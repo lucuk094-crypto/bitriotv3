@@ -13,6 +13,9 @@ import {
   isEncryptedSoundCloudTranscoding,
   mp4LooksPlayable,
   isMp3Frame,
+  mp4DurationSec,
+  hlsPlaylistDurationSec,
+  isDurationAcceptable,
 } from './streamResolver.js';
 
 const require = createRequire(import.meta.url);
@@ -266,4 +269,92 @@ test('mp3 detection accepts ID3 and frame sync, rejects junk', () => {
   assert.equal(isMp3Frame(Buffer.from([0xff, 0xfb, 0x90, 0x00])), true); // frame sync
   assert.equal(isMp3Frame(Buffer.from([0x00, 0x00, 0x00, 0x20])), false);
   assert.equal(isMp3Frame(Buffer.from([0x00])), false);
+});
+
+
+// ---------------------------------------------------------------------------
+// Duration fidelity (regression: SoundCloud uploads were cut short or were a
+// completely different track, so playback never matched the original length)
+// ---------------------------------------------------------------------------
+
+function box(type: string, payload: Buffer): Buffer {
+  const head = Buffer.alloc(8);
+  head.writeUInt32BE(payload.length + 8, 0);
+  head.write(type, 4, 'latin1');
+  return Buffer.concat([head, payload]);
+}
+
+/** Box whose payload starts with version(1)+flags(3), like tfhd/trun/mdhd. */
+function fullBox(type: string, flags: number, body: Buffer): Buffer {
+  const prefix = Buffer.alloc(4);
+  prefix.writeUInt8(0, 0);
+  prefix.writeUIntBE(flags, 1, 3);
+  return box(type, Buffer.concat([prefix, body]));
+}
+
+/** Minimal fMP4: mdhd(timescale) + trex + tfhd(default_sample_duration) + trun. */
+function buildFragmentedMp4(opts: {
+  timescale: number;
+  sampleCount: number;
+  sampleDuration: number;
+}): Buffer {
+  const { timescale, sampleCount, sampleDuration } = opts;
+
+  const mdhdBody = Buffer.alloc(20);
+  mdhdBody.writeUInt32BE(timescale, 8); // creation(4) + modification(4) -> timescale
+  const mdhd = fullBox('mdhd', 0, mdhdBody);
+
+  const trexPayload = Buffer.alloc(20);
+  trexPayload.writeUInt32BE(1, 4); // trackId
+  const trex = box('trex', trexPayload);
+
+  // tfhd: track_ID(4) + default_sample_duration(4)
+  const tfhdBody = Buffer.alloc(8);
+  tfhdBody.writeUInt32BE(1, 0); // track_ID
+  tfhdBody.writeUInt32BE(sampleDuration, 4); // default_sample_duration
+  const tfhd = fullBox('tfhd', 0x020038, tfhdBody);
+
+  // trun: sample_count(4) only (no per-sample durations -> use tfhd default)
+  const trunBody = Buffer.alloc(4);
+  trunBody.writeUInt32BE(sampleCount, 0);
+  const trun = fullBox('trun', 0x000200, trunBody);
+
+  // pad so the declared sample table fits inside the buffer
+  return Buffer.concat([mdhd, trex, tfhd, trun, Buffer.alloc(sampleCount * 4 + 512)]);
+}
+
+test('mp4DurationSec reads tfhd default_sample_duration (SoundCloud fMP4 layout)', () => {
+  // 44100 Hz / 1024 samples per frame -> ~43.07 frames per second
+  const mp4 = buildFragmentedMp4({ timescale: 44100, sampleCount: 4310, sampleDuration: 1024 });
+  const expected = (4310 * 1024) / 44100;
+  assert.ok(Math.abs(mp4DurationSec(mp4) - expected) < 0.05, 'duration mismatch');
+});
+
+test('mp4DurationSec returns 0 for unusable buffers instead of throwing', () => {
+  assert.equal(mp4DurationSec(Buffer.alloc(10)), 0);
+  assert.equal(mp4DurationSec(Buffer.from('not an mp4 at all'.repeat(20))), 0);
+});
+
+test('hlsPlaylistDurationSec sums every #EXTINF segment', () => {
+  const playlist = [
+    '#EXTM3U',
+    '#EXT-X-VERSION:7',
+    '#EXTINF:10.005,',
+    'seg0.mp4',
+    '#EXTINF:10.005,',
+    'seg1.mp4',
+    '#EXTINF:5.12,',
+    'seg2.mp4',
+    '#EXT-X-ENDLIST',
+  ].join('\n');
+  assert.equal(hlsPlaylistDurationSec(playlist), 25.13);
+});
+
+test('isDurationAcceptable enforces full-length tracks within tolerance', () => {
+  assert.equal(isDurationAcceptable(267, 267), true);
+  assert.equal(isDurationAcceptable(261, 267), true); // -6s
+  assert.equal(isDurationAcceptable(248, 267), false); // truncated upload
+  assert.equal(isDurationAcceptable(160, 202), false); // cut remix
+  assert.equal(isDurationAcceptable(3646, 195), false); // wrong song entirely
+  assert.equal(isDurationAcceptable(0, 195), true); // unknown -> don't block
 });

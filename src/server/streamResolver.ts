@@ -269,6 +269,175 @@ async function probePlayableAudio(
   }
 }
 
+/**
+ * Duration tolerance between the reference track (YouTube Music catalog) and a
+ * third-party candidate. Uploads that are cut short, extended, or are a totally
+ * different song must never be served — the user expects the FULL original track.
+ */
+export const DURATION_TOLERANCE_SEC = 8;
+
+export function isDurationAcceptable(
+  candidateSec: number,
+  targetSec: number,
+  tolerance = DURATION_TOLERANCE_SEC
+): boolean {
+  if (!Number.isFinite(candidateSec) || !Number.isFinite(targetSec)) return true;
+  if (targetSec <= 0 || candidateSec <= 0) return true;
+  return Math.abs(candidateSec - targetSec) <= tolerance;
+}
+
+/** Total playable duration of an HLS playlist (#EXTINF sum) or a progressive file. */
+export function hlsPlaylistDurationSec(playlist: string): number {
+  let total = 0;
+  for (const line of playlist.split('\n')) {
+    const m = line.trim().match(/^#EXTINF:\s*([\d.]+)/);
+    if (m) total += Number.parseFloat(m[1]) || 0;
+  }
+  return Math.round(total * 100) / 100;
+}
+
+/**
+ * Exact duration of a buffered fMP4 (init + media segments).
+ * Sums every `trun` sample duration and divides by the `mdhd` timescale.
+ */
+/** Reads one `tfhd` box: default_sample_duration when the flag is present. */
+function parseTfhdDefaultDuration(buf: Buffer, tfhdIdx: number): number | null {
+  if (tfhdIdx < 0 || tfhdIdx + 12 > buf.length) return null;
+  const flags = buf.readUIntBE(tfhdIdx + 5, 3); // version at +4, flags at +5
+  if ((flags & 0x000008) === 0) return null; // default_sample_duration absent
+  let off = tfhdIdx + 12; // version/flags(4) + track_ID(4) already behind the type
+  if ((flags & 0x000001) !== 0) off += 8; // base_data_offset
+  if ((flags & 0x000002) !== 0) off += 4; // sample_description_index
+  if (off + 4 > buf.length) return null;
+  const value = buf.readUInt32BE(off);
+  return Number.isFinite(value) ? value : null;
+}
+
+export function mp4DurationSec(buf: Buffer): number {
+  if (!buf || buf.length < 64) return 0;
+
+  // `indexOf` returns the position of the box *type* string, i.e. 4 bytes after
+  // the box start, so the version byte sits at idx+4 and the fields follow.
+  let timescale = 0;
+  const mdhdIdx = buf.indexOf('mdhd');
+  if (mdhdIdx > 0 && mdhdIdx + 24 < buf.length) {
+    const version = buf[mdhdIdx + 4];
+    try {
+      timescale = version === 1 ? buf.readUInt32BE(mdhdIdx + 24) : buf.readUInt32BE(mdhdIdx + 16);
+    } catch {
+      timescale = 0;
+    }
+  }
+
+  // Collect per-fragment default sample durations. SoundCloud's fMP4 puts the
+  // timing in `tfhd` (default_sample_duration) and only sample *sizes* in `trun`.
+  const tfhdDefaults: Array<{ at: number; duration: number }> = [];
+  {
+    let cursor = 0;
+    while (true) {
+      const idx = buf.indexOf('tfhd', cursor);
+      if (idx < 0) break;
+      cursor = idx + 4;
+      const duration = parseTfhdDefaultDuration(buf, idx);
+      if (duration !== null && duration <= 44100 * 10) {
+        // sanity: one sample can never be 10s+ long
+        tfhdDefaults.push({ at: idx, duration });
+      }
+    }
+  }
+
+  let trexDefaultDur = 0;
+  const trexIdx = buf.indexOf('trex');
+  if (trexIdx > 0 && trexIdx + 24 <= buf.length) {
+    // trex: type(4) version/flags(4) trackId(4) defaultDescIdx(4) defaultDuration(4)
+    trexDefaultDur = buf.readUInt32BE(trexIdx + 16) || 0;
+  }
+
+  const defaultDurFor = (trunAt: number): number => {
+    let dur = trexDefaultDur;
+    for (const entry of tfhdDefaults) {
+      if (entry.at < trunAt) dur = entry.duration;
+      else break;
+    }
+    return dur;
+  };
+
+  let sampleUnits = 0;
+  let cursor = 0;
+  const trunTag = Buffer.from('trun');
+  while (true) {
+    const idx = buf.indexOf(trunTag, cursor);
+    if (idx < 0 || idx + 12 > buf.length) break;
+    cursor = idx + 4;
+    const flags = buf.readUIntBE(idx + 5, 3); // version at +4, flags at +5
+    const sampleCount = buf.readUInt32BE(idx + 8);
+    if (sampleCount > 1_000_000) continue; // bogus read, keep scanning
+    let offset = idx + 12;
+    if (flags & 0x000001) offset += 4; // data_offset
+    if (flags & 0x000004) offset += 4; // first_sample_flags
+    const hasDuration = (flags & 0x000100) !== 0;
+    const hasSize = (flags & 0x000200) !== 0;
+    const hasFlags = (flags & 0x000400) !== 0;
+    const hasCto = (flags & 0x000800) !== 0;
+    const perSample =
+      (hasDuration ? 4 : 0) + (hasSize ? 4 : 0) + (hasFlags ? 4 : 0) + (hasCto ? 4 : 0);
+    // Never read past the buffer: trust the declared sample count only when it fits,
+    // otherwise use whatever samples are fully present.
+    const maxSamples = perSample > 0 ? Math.max(0, Math.floor((buf.length - offset) / perSample)) : sampleCount;
+    if (maxSamples === 0) continue;
+    const counted = Math.min(sampleCount, maxSamples);
+    if (hasDuration) {
+      for (let i = 0; i < counted; i++) {
+        sampleUnits += buf.readUInt32BE(offset + i * perSample);
+      }
+    } else {
+      sampleUnits += counted * defaultDurFor(idx);
+    }
+  }
+
+  if (!sampleUnits || !timescale) return 0;
+  return Math.round((sampleUnits / timescale) * 100) / 100;
+}
+
+/** Duration of a progressive MP3 file, parsed from its frame headers. */
+export function mp3DurationSec(buf: Buffer): number {
+  if (!buf || buf.length < 4) return 0;
+  const bitratesV1L3 = [0, 32, 40, 48, 56, 64, 80, 96, 112, 128, 160, 192, 224, 256, 320, 0];
+  const bitratesV2L3 = [0, 8, 16, 24, 32, 40, 48, 56, 64, 80, 96, 112, 128, 144, 160, 0];
+  const sampleRates: Record<number, number[]> = {
+    3: [44100, 48000, 32000],
+    2: [22050, 24000, 16000],
+    0: [11025, 12000, 8000],
+  };
+  const skipId3 = buf[0] === 0x49 && buf[1] === 0x44 && buf[2] === 0x33
+    ? 10 + ((buf[6] & 0x7f) << 21 | (buf[7] & 0x7f) << 14 | (buf[8] & 0x7f) << 7 | (buf[9] & 0x7f))
+    : 0;
+
+  const scan = (start: number): number => {
+    for (let i = start; i < buf.length - 4; i++) {
+      if (buf[i] !== 0xff || (buf[i + 1] & 0xe0) !== 0xe0) continue;
+      const verBits = (buf[i + 1] >> 3) & 0x03;
+      const layer = (buf[i + 1] >> 1) & 0x03;
+      if (verBits === 1 || layer !== 0x01) continue;
+      const brIdx = (buf[i + 2] >> 4) & 0x0f;
+      const srIdx = (buf[i + 2] >> 2) & 0x03;
+      if (brIdx === 0 || brIdx === 15 || srIdx === 3) continue;
+      const table = verBits === 3 ? bitratesV1L3 : bitratesV2L3;
+      const bitrate = table[brIdx] * 1000;
+      const sampleRate = sampleRates[verBits === 3 ? 3 : verBits === 2 ? 2 : 0][srIdx];
+      if (!bitrate || !sampleRate) continue;
+      const mono = ((buf[i + 3] >> 6) & 0x03) === 3;
+      const frameLen = Math.floor((144 * bitrate) / sampleRate) + (mono ? 0 : 0);
+      if (frameLen <= 4) continue;
+      const frames = Math.floor((buf.length - i) / frameLen);
+      return Math.round(((frames * 1152) / sampleRate) * 100) / 100;
+    }
+    return 0;
+  };
+
+  return scan(skipId3) || scan(0);
+}
+
 export function isEncryptedSoundCloudTranscoding(tc: any): boolean {
   const protocol = String(tc?.format?.protocol || '').toLowerCase();
   if (protocol.includes('encrypted')) return true;
@@ -385,7 +554,7 @@ async function tryJioSaavnStream(
         const hasArtistMatch =
           artistWords.length === 0 || artistWords.some((w) => normCandArt.includes(w));
         const durationMismatch =
-          durationHintSec >= 60 && candDur > 0 && Math.abs(candDur - durationHintSec) > 65;
+          durationHintSec >= 60 && candDur > 0 && Math.abs(candDur - durationHintSec) > 15;
         return { item: r, score: s, hasArtistMatch, durationMismatch, candDur };
       })
       .filter(
@@ -494,7 +663,7 @@ async function trySoundCloudStream(
   if (!clientId) return null;
 
   const searchUrl = (cid: string) =>
-    `https://api-v2.soundcloud.com/search/tracks?q=${encodeURIComponent(query)}&limit=10&client_id=${encodeURIComponent(cid)}`;
+    `https://api-v2.soundcloud.com/search/tracks?q=${encodeURIComponent(query)}&limit=25&client_id=${encodeURIComponent(cid)}`;
 
   try {
     let res = await fetch(searchUrl(clientId), {
@@ -547,10 +716,10 @@ async function trySoundCloudStream(
 
         return { track: t, score: adjustedScore };
       })
-      .filter((entry) => entry.score >= 35)
+      .filter((entry) => entry.score >= 25)
       .sort((a, b) => b.score - a.score);
 
-    for (const { track } of candidates.slice(0, 5)) {
+    for (const { track } of candidates.slice(0, 8)) {
       const transcodings: any[] = track.media?.transcodings || [];
       const authParam = track.track_authorization
         ? `&track_authorization=${encodeURIComponent(track.track_authorization)}`
@@ -630,6 +799,11 @@ async function trySoundCloudStream(
         const combined = Buffer.concat(segmentBuffers);
         // Never hand the browser an encrypted or truncated container.
         if (!mp4LooksPlayable(combined)) {
+          continue;
+        }
+        // The upload must be the FULL original track, not a cut/edit/re-upload.
+        const measuredSec = mp4DurationSec(combined);
+        if (!isDurationAcceptable(measuredSec, durationHintSec)) {
           continue;
         }
         if (combined.length > 0) {

@@ -1231,6 +1231,93 @@ function mp4LooksPlayable(buf) {
   if (!headText.includes("moov")) return false;
   return !mp4HasEncryptedSampleEntry(buf);
 }
+var DURATION_TOLERANCE_SEC = 8;
+function isDurationAcceptable(candidateSec, targetSec, tolerance = DURATION_TOLERANCE_SEC) {
+  if (!Number.isFinite(candidateSec) || !Number.isFinite(targetSec)) return true;
+  if (targetSec <= 0 || candidateSec <= 0) return true;
+  return Math.abs(candidateSec - targetSec) <= tolerance;
+}
+function parseTfhdDefaultDuration(buf, tfhdIdx) {
+  if (tfhdIdx < 0 || tfhdIdx + 12 > buf.length) return null;
+  const flags = buf.readUIntBE(tfhdIdx + 5, 3);
+  if ((flags & 8) === 0) return null;
+  let off = tfhdIdx + 12;
+  if ((flags & 1) !== 0) off += 8;
+  if ((flags & 2) !== 0) off += 4;
+  if (off + 4 > buf.length) return null;
+  const value = buf.readUInt32BE(off);
+  return Number.isFinite(value) ? value : null;
+}
+function mp4DurationSec(buf) {
+  if (!buf || buf.length < 64) return 0;
+  let timescale = 0;
+  const mdhdIdx = buf.indexOf("mdhd");
+  if (mdhdIdx > 0 && mdhdIdx + 24 < buf.length) {
+    const version = buf[mdhdIdx + 4];
+    try {
+      timescale = version === 1 ? buf.readUInt32BE(mdhdIdx + 24) : buf.readUInt32BE(mdhdIdx + 16);
+    } catch {
+      timescale = 0;
+    }
+  }
+  const tfhdDefaults = [];
+  {
+    let cursor2 = 0;
+    while (true) {
+      const idx = buf.indexOf("tfhd", cursor2);
+      if (idx < 0) break;
+      cursor2 = idx + 4;
+      const duration = parseTfhdDefaultDuration(buf, idx);
+      if (duration !== null && duration <= 44100 * 10) {
+        tfhdDefaults.push({ at: idx, duration });
+      }
+    }
+  }
+  let trexDefaultDur = 0;
+  const trexIdx = buf.indexOf("trex");
+  if (trexIdx > 0 && trexIdx + 24 <= buf.length) {
+    trexDefaultDur = buf.readUInt32BE(trexIdx + 16) || 0;
+  }
+  const defaultDurFor = (trunAt) => {
+    let dur = trexDefaultDur;
+    for (const entry of tfhdDefaults) {
+      if (entry.at < trunAt) dur = entry.duration;
+      else break;
+    }
+    return dur;
+  };
+  let sampleUnits = 0;
+  let cursor = 0;
+  const trunTag = Buffer.from("trun");
+  while (true) {
+    const idx = buf.indexOf(trunTag, cursor);
+    if (idx < 0 || idx + 12 > buf.length) break;
+    cursor = idx + 4;
+    const flags = buf.readUIntBE(idx + 5, 3);
+    const sampleCount = buf.readUInt32BE(idx + 8);
+    if (sampleCount > 1e6) continue;
+    let offset = idx + 12;
+    if (flags & 1) offset += 4;
+    if (flags & 4) offset += 4;
+    const hasDuration = (flags & 256) !== 0;
+    const hasSize = (flags & 512) !== 0;
+    const hasFlags = (flags & 1024) !== 0;
+    const hasCto = (flags & 2048) !== 0;
+    const perSample = (hasDuration ? 4 : 0) + (hasSize ? 4 : 0) + (hasFlags ? 4 : 0) + (hasCto ? 4 : 0);
+    const maxSamples = perSample > 0 ? Math.max(0, Math.floor((buf.length - offset) / perSample)) : sampleCount;
+    if (maxSamples === 0) continue;
+    const counted = Math.min(sampleCount, maxSamples);
+    if (hasDuration) {
+      for (let i = 0; i < counted; i++) {
+        sampleUnits += buf.readUInt32BE(offset + i * perSample);
+      }
+    } else {
+      sampleUnits += counted * defaultDurFor(idx);
+    }
+  }
+  if (!sampleUnits || !timescale) return 0;
+  return Math.round(sampleUnits / timescale * 100) / 100;
+}
 function isEncryptedSoundCloudTranscoding(tc) {
   const protocol = String(tc?.format?.protocol || "").toLowerCase();
   if (protocol.includes("encrypted")) return true;
@@ -1321,7 +1408,7 @@ async function tryJioSaavnStream(title, artist, durationHintSec = 0) {
       );
       const normCandArt = normText(candArtist);
       const hasArtistMatch = artistWords.length === 0 || artistWords.some((w) => normCandArt.includes(w));
-      const durationMismatch = durationHintSec >= 60 && candDur > 0 && Math.abs(candDur - durationHintSec) > 65;
+      const durationMismatch = durationHintSec >= 60 && candDur > 0 && Math.abs(candDur - durationHintSec) > 15;
       return { item: r, score: s, hasArtistMatch, durationMismatch, candDur };
     }).filter(
       (entry) => entry.hasArtistMatch && !entry.durationMismatch && entry.score >= (artistWords.length > 0 ? 60 : 50)
@@ -1407,7 +1494,7 @@ async function trySoundCloudStream(title, artist, durationHintSec = 0) {
   if (!query) return null;
   let clientId = await getSoundCloudClientId(false);
   if (!clientId) return null;
-  const searchUrl = (cid) => `https://api-v2.soundcloud.com/search/tracks?q=${encodeURIComponent(query)}&limit=10&client_id=${encodeURIComponent(cid)}`;
+  const searchUrl = (cid) => `https://api-v2.soundcloud.com/search/tracks?q=${encodeURIComponent(query)}&limit=25&client_id=${encodeURIComponent(cid)}`;
   try {
     let res = await fetch(searchUrl(clientId), {
       headers: {
@@ -1448,8 +1535,8 @@ async function trySoundCloudStream(title, artist, durationHintSec = 0) {
         adjustedScore -= 30;
       }
       return { track: t, score: adjustedScore };
-    }).filter((entry) => entry.score >= 35).sort((a, b) => b.score - a.score);
-    for (const { track } of candidates.slice(0, 5)) {
+    }).filter((entry) => entry.score >= 25).sort((a, b) => b.score - a.score);
+    for (const { track } of candidates.slice(0, 8)) {
       const transcodings = track.media?.transcodings || [];
       const authParam = track.track_authorization ? `&track_authorization=${encodeURIComponent(track.track_authorization)}` : "";
       const progressiveMp3 = transcodings.find(
@@ -1502,6 +1589,10 @@ async function trySoundCloudStream(title, artist, durationHintSec = 0) {
         const segmentBuffers = await fetchBuffersInBatches([initUri, ...segments], 6);
         const combined = Buffer.concat(segmentBuffers);
         if (!mp4LooksPlayable(combined)) {
+          continue;
+        }
+        const measuredSec = mp4DurationSec(combined);
+        if (!isDurationAcceptable(measuredSec, durationHintSec)) {
           continue;
         }
         if (combined.length > 0) {
