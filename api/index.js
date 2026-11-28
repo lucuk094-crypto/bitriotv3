@@ -1266,6 +1266,14 @@ function isDurationAcceptable(candidateSec, targetSec, tolerance = DURATION_TOLE
   if (targetSec <= 0 || candidateSec <= 0) return true;
   return Math.abs(candidateSec - targetSec) <= tolerance;
 }
+function hlsPlaylistDurationSec(playlist) {
+  let total = 0;
+  for (const line of playlist.split("\n")) {
+    const m = line.trim().match(/^#EXTINF:\s*([\d.]+)/);
+    if (m) total += Number.parseFloat(m[1]) || 0;
+  }
+  return Math.round(total * 100) / 100;
+}
 function parseTfhdDefaultDuration(buf, tfhdIdx) {
   if (tfhdIdx < 0 || tfhdIdx + 12 > buf.length) return null;
   const flags = buf.readUIntBE(tfhdIdx + 5, 3);
@@ -1569,6 +1577,27 @@ async function fetchBuffersInBatches(urls, concurrency = 6) {
   await Promise.all(workers);
   return results;
 }
+async function pickSoundCloudCandidateSec(title, artist, durationHintSec = 0) {
+  const query = normalizeTrackQuery(title, artist);
+  if (!query) return 0;
+  try {
+    const clientId = await getSoundCloudClientId();
+    if (!clientId) return 0;
+    const res = await fetch(
+      `https://api-v2.soundcloud.com/search/tracks?q=${encodeURIComponent(query)}&limit=25&client_id=${encodeURIComponent(clientId)}`,
+      { signal: AbortSignal.timeout(7e3) }
+    );
+    if (!res.ok) return 0;
+    const data = await res.json();
+    const ranked = (data.collection || []).filter((t) => isFullLengthSoundCloudTrack(t, durationHintSec)).map((t) => {
+      const durSec = Math.round((t.duration || 0) / 1e3);
+      return { track: t, durSec, score: scoreCandidateMatch(t.title || "", t.user?.username || "", title, artist, durSec, durationHintSec) };
+    }).filter((entry) => entry.score >= 55).sort((a, b) => b.score - a.score);
+    return ranked[0]?.durSec || 0;
+  } catch {
+    return 0;
+  }
+}
 async function trySoundCloudStream(title, artist, durationHintSec = 0) {
   const query = normalizeTrackQuery(title, artist);
   if (!query) return null;
@@ -1602,7 +1631,14 @@ async function trySoundCloudStream(title, artist, durationHintSec = 0) {
         durSec,
         durationHintSec
       );
-      let adjustedScore = s;
+      let lengthBonus = 0;
+      if (durationHintSec > 0 && durSec > 0) {
+        const delta = Math.abs(durSec - durationHintSec);
+        if (delta <= 5) lengthBonus = 20;
+        else if (delta <= DURATION_TOLERANCE_SEC) lengthBonus = 8;
+        else lengthBonus = -25;
+      }
+      let adjustedScore = s + lengthBonus;
       const candIsDj = /dj|remix|kane|slowed|reverb|bass|mashup/i.test(`${t.title} ${t.user?.username}`);
       if (isTargetDjOrRemix && !candIsDj) {
         adjustedScore -= 25;
@@ -1616,7 +1652,7 @@ async function trySoundCloudStream(title, artist, durationHintSec = 0) {
       }
       return { track: t, score: adjustedScore };
     }).filter((entry) => entry.score >= 25).sort((a, b) => b.score - a.score);
-    for (const { track } of candidates.slice(0, 8)) {
+    for (const { track } of candidates.slice(0, 15)) {
       const transcodings = track.media?.transcodings || [];
       const authParam = track.track_authorization ? `&track_authorization=${encodeURIComponent(track.track_authorization)}` : "";
       const progressiveMp3 = transcodings.find(
@@ -1631,12 +1667,29 @@ async function trySoundCloudStream(title, artist, durationHintSec = 0) {
           if (r.ok) {
             const payload = await r.json();
             if (payload.url) {
-              return {
-                url: payload.url,
-                mimeType: "audio/mpeg",
-                source: "soundcloud",
-                expiresAt: Date.now() + STREAM_TTL_MS
-              };
+              const headRes = await fetch(payload.url, {
+                headers: { Range: "bytes=0-1048575" },
+                signal: AbortSignal.timeout(8e3)
+              });
+              if (headRes.ok || headRes.status === 206) {
+                const head = Buffer.from(await headRes.arrayBuffer());
+                const measured = mp3DurationSec(head);
+                const contentRange = headRes.headers.get("content-range") || "";
+                const totalBytes = Number(contentRange.split("/")[1] || 0);
+                let effective = measured;
+                if (measured > 0 && head.length > 0 && totalBytes > head.length) {
+                  effective = measured * (totalBytes / head.length);
+                }
+                if (isDurationAcceptable(effective, durationHintSec)) {
+                  return {
+                    url: payload.url,
+                    mimeType: "audio/mpeg",
+                    source: "soundcloud",
+                    measuredSec: effective,
+                    expiresAt: Date.now() + STREAM_TTL_MS
+                  };
+                }
+              }
             }
           }
         } catch {
@@ -1666,6 +1719,10 @@ async function trySoundCloudStream(title, artist, durationHintSec = 0) {
         const initUri = mapLine?.match(/URI="([^"]+)"/)?.[1];
         const segments = lines.filter((l) => !l.startsWith("#"));
         if (!initUri || segments.length === 0) continue;
+        const playlistSec = hlsPlaylistDurationSec(m3u8);
+        if (playlistSec > 0 && !isDurationAcceptable(playlistSec, durationHintSec)) {
+          continue;
+        }
         const segmentBuffers = await fetchBuffersInBatches([initUri, ...segments], 6);
         const combined = Buffer.concat(segmentBuffers);
         if (!mp4LooksPlayable(combined)) {
@@ -1762,6 +1819,10 @@ async function resolveAudioStream(videoId, titleHint, artistHint, durationHintSe
     }
     const deezer = await tryDeezerStream(title, artist);
     if (deezer) {
+      const fullLengthExists = await pickSoundCloudCandidateSec(title, artist, durationHintSec);
+      if (fullLengthExists >= 60) {
+        return null;
+      }
       setStreamCache(videoId, deezer);
       return deezer;
     }

@@ -715,6 +715,37 @@ async function fetchBuffersInBatches(urls: string[], concurrency = 6): Promise<B
   return results;
 }
 
+/** Picks the best SoundCloud upload for a query and returns its duration in seconds. */
+export async function pickSoundCloudCandidateSec(
+  title: string,
+  artist: string,
+  durationHintSec = 0
+): Promise<number> {
+  const query = normalizeTrackQuery(title, artist);
+  if (!query) return 0;
+  try {
+    const clientId = await getSoundCloudClientId();
+    if (!clientId) return 0;
+    const res = await fetch(
+      `https://api-v2.soundcloud.com/search/tracks?q=${encodeURIComponent(query)}&limit=25&client_id=${encodeURIComponent(clientId)}`,
+      { signal: AbortSignal.timeout(7000) }
+    );
+    if (!res.ok) return 0;
+    const data = (await res.json()) as { collection?: any[] };
+    const ranked = (data.collection || [])
+      .filter((t) => isFullLengthSoundCloudTrack(t, durationHintSec))
+      .map((t) => {
+        const durSec = Math.round((t.duration || 0) / 1000);
+        return { track: t, durSec, score: scoreCandidateMatch(t.title || '', t.user?.username || '', title, artist, durSec, durationHintSec) };
+      })
+      .filter((entry) => entry.score >= 55)
+      .sort((a, b) => b.score - a.score);
+    return ranked[0]?.durSec || 0;
+  } catch {
+    return 0;
+  }
+}
+
 async function trySoundCloudStream(
   title: string,
   artist: string,
@@ -762,7 +793,16 @@ async function trySoundCloudStream(
           durSec,
           durationHintSec
         );
-        let adjustedScore = s;
+        // Several uploads of the same song exist; the one whose length matches the
+        // original most closely is the master we want to serve.
+        let lengthBonus = 0;
+        if (durationHintSec > 0 && durSec > 0) {
+          const delta = Math.abs(durSec - durationHintSec);
+          if (delta <= 5) lengthBonus = 20;
+          else if (delta <= DURATION_TOLERANCE_SEC) lengthBonus = 8;
+          else lengthBonus = -25;
+        }
+        let adjustedScore = s + lengthBonus;
         // If target is a DJ / remix track, penalize non-DJ tracks and boost matching DJ tracks
         const candIsDj = /dj|remix|kane|slowed|reverb|bass|mashup/i.test(`${t.title} ${t.user?.username}`);
         if (isTargetDjOrRemix && !candIsDj) {
@@ -783,13 +823,15 @@ async function trySoundCloudStream(
       .filter((entry) => entry.score >= 25)
       .sort((a, b) => b.score - a.score);
 
-    for (const { track } of candidates.slice(0, 8)) {
+    for (const { track } of candidates.slice(0, 15)) {
       const transcodings: any[] = track.media?.transcodings || [];
       const authParam = track.track_authorization
         ? `&track_authorization=${encodeURIComponent(track.track_authorization)}`
         : '';
 
-      // Prefer progressive direct MP3 stream if offered (no segment assembly needed)
+      // Prefer progressive direct MP3 stream if offered (no segment assembly needed).
+      // The file length is verified from its first frames: a truncated re-upload
+      // must not be served as if it were the full original track.
       const progressiveMp3 = transcodings.find(
         (tc) => tc.format?.protocol === 'progressive' && tc.url
       );
@@ -802,12 +844,31 @@ async function trySoundCloudStream(
           if (r.ok) {
             const payload = (await r.json()) as { url?: string };
             if (payload.url) {
-              return {
-                url: payload.url,
-                mimeType: 'audio/mpeg',
-                source: 'soundcloud',
-                expiresAt: Date.now() + STREAM_TTL_MS,
-              };
+              const headRes = await fetch(payload.url, {
+                headers: { Range: 'bytes=0-1048575' },
+                signal: AbortSignal.timeout(8000),
+              });
+              if (headRes.ok || headRes.status === 206) {
+                const head = Buffer.from(await headRes.arrayBuffer());
+                // MP3 headers need a good chunk of frames before the estimate is stable.
+                const measured = mp3DurationSec(head);
+                const contentRange = headRes.headers.get('content-range') || '';
+                const totalBytes = Number(contentRange.split('/')[1] || 0);
+                // Extrapolate to the whole file when only the head was fetched.
+                let effective = measured;
+                if (measured > 0 && head.length > 0 && totalBytes > head.length) {
+                  effective = measured * (totalBytes / head.length);
+                }
+                if (isDurationAcceptable(effective, durationHintSec)) {
+                  return {
+                    url: payload.url,
+                    mimeType: 'audio/mpeg',
+                    source: 'soundcloud',
+                    measuredSec: effective,
+                    expiresAt: Date.now() + STREAM_TTL_MS,
+                  };
+                }
+              }
             }
           }
         } catch {
@@ -858,6 +919,13 @@ async function trySoundCloudStream(
         const segments = lines.filter((l) => !l.startsWith('#'));
 
         if (!initUri || segments.length === 0) continue;
+
+        // Cheap pre-check: the playlist's own duration already tells us whether
+        // this upload is the full original track. Skip the download otherwise.
+        const playlistSec = hlsPlaylistDurationSec(m3u8);
+        if (playlistSec > 0 && !isDurationAcceptable(playlistSec, durationHintSec)) {
+          continue;
+        }
 
         const segmentBuffers = await fetchBuffersInBatches([initUri, ...segments], 6);
         const combined = Buffer.concat(segmentBuffers);
@@ -980,9 +1048,16 @@ export async function resolveAudioStream(
       return sc;
     }
 
-    // 6. Last-resort Deezer 30s preview fallback
+    // 6. Nothing full-length could be decoded. Before serving a 30s preview,
+    //    ask SoundCloud whether the full upload exists at all: if it does (but
+    //    could not be assembled right now) fail loudly instead of playing a
+    //    snippet that would look like a wrong/short song.
     const deezer = await tryDeezerStream(title, artist);
     if (deezer) {
+      const fullLengthExists = await pickSoundCloudCandidateSec(title, artist, durationHintSec);
+      if (fullLengthExists >= 60) {
+        return null;
+      }
       setStreamCache(videoId, deezer);
       return deezer;
     }
