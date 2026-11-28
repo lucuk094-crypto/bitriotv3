@@ -1,0 +1,6 @@
+{
+  "name": "IceBeats",
+  "description": "IceBeats Web Music Player with synchronized lyrics, smart queue, and reliable audio streaming.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
