@@ -8,6 +8,8 @@ export interface ResolvedStream {
   needsResolve?: boolean;
   userAgent?: string;
   buffer?: Buffer;
+  /** Duration of the audio we are about to serve (seconds), 0 when unknown. */
+  measuredSec?: number;
   expiresAt: number;
 }
 
@@ -276,6 +278,46 @@ async function probePlayableAudio(
  */
 export const DURATION_TOLERANCE_SEC = 8;
 
+/**
+ * Duration of any audio container we may serve: fragmented MP4 (tfhd/trun),
+ * plain MP4/AAC from catalog APIs (mvhd/mdhd) or MP3 frames.
+ */
+export function containerDurationSec(buf: Buffer): number {
+  if (!buf || buf.length < 64) return 0;
+  const hasMoof = buf.indexOf('moof') >= 0;
+  if (hasMoof) {
+    const fragmented = mp4DurationSec(buf);
+    if (fragmented > 0) return fragmented;
+  }
+
+  // Movie header: version(1) flags(3) creation(4) modification(4) timescale(4) duration(4)
+  const mvhdIdx = buf.indexOf('mvhd');
+  if (mvhdIdx > 0 && mvhdIdx + 32 <= buf.length) {
+    const version = buf[mvhdIdx + 4];
+    try {
+      if (version === 1 && mvhdIdx + 44 <= buf.length) {
+        const scale = buf.readUInt32BE(mvhdIdx + 24);
+        const dur = Number(buf.readBigUInt64BE(mvhdIdx + 28));
+        if (scale > 0 && dur > 0) return Math.round((dur / scale) * 100) / 100;
+      } else {
+        const scale = buf.readUInt32BE(mvhdIdx + 16);
+        const dur = buf.readUInt32BE(mvhdIdx + 20);
+        if (scale > 0 && dur > 0) return Math.round((dur / scale) * 100) / 100;
+      }
+    } catch {
+      /* fall through */
+    }
+  }
+
+  const fragmented = mp4DurationSec(buf);
+  if (fragmented > 0) return fragmented;
+
+  const mp3 = mp3DurationSec(buf);
+  if (mp3 > 0) return mp3;
+
+  return 0;
+}
+
 export function isDurationAcceptable(
   candidateSec: number,
   targetSec: number,
@@ -505,6 +547,21 @@ async function tryYouTubeInnerTubeStream(
   }
 }
 
+/** Reads the first few hundred KB of a remote file and returns its duration. */
+async function readRemoteDurationSec(url: string): Promise<number> {
+  try {
+    const res = await fetch(url, {
+      headers: { Range: 'bytes=0-524287' },
+      signal: AbortSignal.timeout(8000),
+    });
+    if (!res.ok && res.status !== 206) return 0;
+    const head = Buffer.from(await res.arrayBuffer());
+    return containerDurationSec(head);
+  } catch {
+    return 0;
+  }
+}
+
 async function tryJioSaavnStream(
   title: string,
   artist: string,
@@ -578,10 +635,17 @@ async function tryJioSaavnStream(
             const mimeType = detected.includes('mpeg') && !detected.includes('mp4')
               ? 'audio/mpeg'
               : 'audio/mp4';
+            // Catalog APIs happily return a different edit (or a karaoke cover).
+            // Read the container header and require the original length.
+            const headDuration = await readRemoteDurationSec(candidateUrl);
+            if (!isDurationAcceptable(headDuration, durationHintSec)) {
+              continue;
+            }
             return {
               url: candidateUrl,
               mimeType,
               source: 'jiosaavn',
+              measuredSec: headDuration,
               expiresAt: Date.now() + STREAM_TTL_MS,
             };
           }

@@ -1232,6 +1232,35 @@ function mp4LooksPlayable(buf) {
   return !mp4HasEncryptedSampleEntry(buf);
 }
 var DURATION_TOLERANCE_SEC = 8;
+function containerDurationSec(buf) {
+  if (!buf || buf.length < 64) return 0;
+  const hasMoof = buf.indexOf("moof") >= 0;
+  if (hasMoof) {
+    const fragmented2 = mp4DurationSec(buf);
+    if (fragmented2 > 0) return fragmented2;
+  }
+  const mvhdIdx = buf.indexOf("mvhd");
+  if (mvhdIdx > 0 && mvhdIdx + 32 <= buf.length) {
+    const version = buf[mvhdIdx + 4];
+    try {
+      if (version === 1 && mvhdIdx + 44 <= buf.length) {
+        const scale = buf.readUInt32BE(mvhdIdx + 24);
+        const dur = Number(buf.readBigUInt64BE(mvhdIdx + 28));
+        if (scale > 0 && dur > 0) return Math.round(dur / scale * 100) / 100;
+      } else {
+        const scale = buf.readUInt32BE(mvhdIdx + 16);
+        const dur = buf.readUInt32BE(mvhdIdx + 20);
+        if (scale > 0 && dur > 0) return Math.round(dur / scale * 100) / 100;
+      }
+    } catch {
+    }
+  }
+  const fragmented = mp4DurationSec(buf);
+  if (fragmented > 0) return fragmented;
+  const mp3 = mp3DurationSec(buf);
+  if (mp3 > 0) return mp3;
+  return 0;
+}
 function isDurationAcceptable(candidateSec, targetSec, tolerance = DURATION_TOLERANCE_SEC) {
   if (!Number.isFinite(candidateSec) || !Number.isFinite(targetSec)) return true;
   if (targetSec <= 0 || candidateSec <= 0) return true;
@@ -1318,6 +1347,39 @@ function mp4DurationSec(buf) {
   if (!sampleUnits || !timescale) return 0;
   return Math.round(sampleUnits / timescale * 100) / 100;
 }
+function mp3DurationSec(buf) {
+  if (!buf || buf.length < 4) return 0;
+  const bitratesV1L3 = [0, 32, 40, 48, 56, 64, 80, 96, 112, 128, 160, 192, 224, 256, 320, 0];
+  const bitratesV2L3 = [0, 8, 16, 24, 32, 40, 48, 56, 64, 80, 96, 112, 128, 144, 160, 0];
+  const sampleRates = {
+    3: [44100, 48e3, 32e3],
+    2: [22050, 24e3, 16e3],
+    0: [11025, 12e3, 8e3]
+  };
+  const skipId3 = buf[0] === 73 && buf[1] === 68 && buf[2] === 51 ? 10 + ((buf[6] & 127) << 21 | (buf[7] & 127) << 14 | (buf[8] & 127) << 7 | buf[9] & 127) : 0;
+  const scan = (start) => {
+    for (let i = start; i < buf.length - 4; i++) {
+      if (buf[i] !== 255 || (buf[i + 1] & 224) !== 224) continue;
+      const verBits = buf[i + 1] >> 3 & 3;
+      const layer = buf[i + 1] >> 1 & 3;
+      if (verBits === 1 || layer !== 1) continue;
+      const brIdx = buf[i + 2] >> 4 & 15;
+      const srIdx = buf[i + 2] >> 2 & 3;
+      if (brIdx === 0 || brIdx === 15 || srIdx === 3) continue;
+      const table = verBits === 3 ? bitratesV1L3 : bitratesV2L3;
+      const bitrate = table[brIdx] * 1e3;
+      const sampleRate = sampleRates[verBits === 3 ? 3 : verBits === 2 ? 2 : 0][srIdx];
+      if (!bitrate || !sampleRate) continue;
+      const mono = (buf[i + 3] >> 6 & 3) === 3;
+      const frameLen = Math.floor(144 * bitrate / sampleRate) + (mono ? 0 : 0);
+      if (frameLen <= 4) continue;
+      const frames = Math.floor((buf.length - i) / frameLen);
+      return Math.round(frames * 1152 / sampleRate * 100) / 100;
+    }
+    return 0;
+  };
+  return scan(skipId3) || scan(0);
+}
 function isEncryptedSoundCloudTranscoding(tc) {
   const protocol = String(tc?.format?.protocol || "").toLowerCase();
   if (protocol.includes("encrypted")) return true;
@@ -1375,6 +1437,19 @@ async function tryYouTubeInnerTubeStream(videoId) {
     return null;
   }
 }
+async function readRemoteDurationSec(url) {
+  try {
+    const res = await fetch(url, {
+      headers: { Range: "bytes=0-524287" },
+      signal: AbortSignal.timeout(8e3)
+    });
+    if (!res.ok && res.status !== 206) return 0;
+    const head = Buffer.from(await res.arrayBuffer());
+    return containerDurationSec(head);
+  } catch {
+    return 0;
+  }
+}
 async function tryJioSaavnStream(title, artist, durationHintSec = 0) {
   const query = normalizeTrackQuery(title, artist);
   if (!query) return null;
@@ -1424,10 +1499,15 @@ async function tryJioSaavnStream(title, artist, durationHintSec = 0) {
           if (probe.ok || probe.status === 206) {
             const detected = String(probe.headers.get("content-type") || "").toLowerCase();
             const mimeType = detected.includes("mpeg") && !detected.includes("mp4") ? "audio/mpeg" : "audio/mp4";
+            const headDuration = await readRemoteDurationSec(candidateUrl);
+            if (!isDurationAcceptable(headDuration, durationHintSec)) {
+              continue;
+            }
             return {
               url: candidateUrl,
               mimeType,
               source: "jiosaavn",
+              measuredSec: headDuration,
               expiresAt: Date.now() + STREAM_TTL_MS
             };
           }
@@ -2479,7 +2559,7 @@ app.get(["/api/play_stream", "/api/stream"], async (req, res) => {
       res.setHeader("Cache-Control", "public, max-age=300");
       res.setHeader("X-Stream-Source", resolved.source);
       res.setHeader("X-Stream-Duration", String(Math.round(mp4DurationSec(resolved.buffer))));
-      res.setHeader("X-Stream-Build", "7959c0a");
+      res.setHeader("X-Stream-Build", "duration-gate-v2");
       const rangeHeader = String(req.headers.range || "");
       const rangeMatch = rangeHeader.match(/^bytes=(\d*)-(\d*)$/);
       if (rangeMatch) {
@@ -2527,6 +2607,10 @@ app.get(["/api/play_stream", "/api/stream"], async (req, res) => {
     if (!upstream.ok && upstream.status !== 206) {
       return res.status(502).json({ success: false, error: `Upstream returned ${upstream.status}` });
     }
+    if (resolved.measuredSec) {
+      res.setHeader("X-Stream-Duration", String(Math.round(resolved.measuredSec)));
+    }
+    res.setHeader("X-Stream-Build", "duration-gate-v2");
     const contentType = upstream.headers.get("content-type") || resolved.mimeType || "audio/mp4";
     const contentLength = upstream.headers.get("content-length");
     const contentRange = upstream.headers.get("content-range");

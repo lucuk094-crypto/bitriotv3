@@ -340,7 +340,7 @@ app.get(['/api/play_stream', '/api/stream'], async (req, res) => {
       res.setHeader('Cache-Control', 'public, max-age=300');
       res.setHeader('X-Stream-Source', resolved.source);
       res.setHeader('X-Stream-Duration', String(Math.round(mp4DurationSec(resolved.buffer))));
-      res.setHeader('X-Stream-Build', '7959c0a');
+      res.setHeader('X-Stream-Build', 'duration-gate-v2');
 
       const rangeHeader = String(req.headers.range || '');
       const rangeMatch = rangeHeader.match(/^bytes=(\d*)-(\d*)$/);
@@ -397,6 +397,11 @@ app.get(['/api/play_stream', '/api/stream'], async (req, res) => {
         .status(502)
         .json({ success: false, error: `Upstream returned ${upstream.status}` });
     }
+
+    if (resolved.measuredSec) {
+      res.setHeader('X-Stream-Duration', String(Math.round(resolved.measuredSec)));
+    }
+    res.setHeader('X-Stream-Build', 'duration-gate-v2');
 
     const contentType = upstream.headers.get('content-type') || resolved.mimeType || 'audio/mp4';
     const contentLength = upstream.headers.get('content-length');

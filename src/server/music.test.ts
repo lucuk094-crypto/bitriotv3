@@ -16,6 +16,7 @@ import {
   mp4DurationSec,
   hlsPlaylistDurationSec,
   isDurationAcceptable,
+  containerDurationSec,
 } from './streamResolver.js';
 
 const require = createRequire(import.meta.url);
@@ -357,4 +358,18 @@ test('isDurationAcceptable enforces full-length tracks within tolerance', () => 
   assert.equal(isDurationAcceptable(160, 202), false); // cut remix
   assert.equal(isDurationAcceptable(3646, 195), false); // wrong song entirely
   assert.equal(isDurationAcceptable(0, 195), true); // unknown -> don't block
+});
+
+
+test('containerDurationSec reads mvhd of a non-fragmented MP4 (JioSaavn)', () => {
+  // JioSaavn served a 323s file for a 202s song; the header has the truth.
+  const body = Buffer.alloc(16);
+  body.writeUInt32BE(1000, 8); // timescale
+  body.writeUInt32BE(323000, 12); // duration in timescale units
+  const mp4 = Buffer.concat([fullBox('mvhd', 0, body), Buffer.alloc(600)]);
+  assert.ok(Math.abs(containerDurationSec(mp4) - 323) < 0.5);
+});
+
+test('containerDurationSec returns 0 when no duration information exists', () => {
+  assert.equal(containerDurationSec(Buffer.alloc(600)), 0);
 });
