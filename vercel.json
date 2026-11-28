@@ -5,7 +5,8 @@
       "src": "server.ts",
       "use": "@vercel/node",
       "config": {
-        "includeFiles": ["templates/**", "static/**", "public/**"]
+        "maxDuration": 30,
+        "includeFiles": ["templates/**", "static/**", "public/**", "src/server/**"]
       }
     }
   ],
