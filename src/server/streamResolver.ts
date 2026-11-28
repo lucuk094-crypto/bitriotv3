@@ -1,4 +1,4 @@
-import { buildJioSaavnStreamUrls } from './desEcb';
+import { buildJioSaavnStreamUrls } from './desEcb.js';
 
 export interface ResolvedStream {
   url: string;

@@ -2,15 +2,15 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import crypto from 'node:crypto';
 import { createRequire } from 'node:module';
-import { decryptDesEcbBase64, buildJioSaavnStreamUrls } from './desEcb';
-import { parseLrc, parseTimeMs, parseTtml } from './lyricsParser';
-import { parseDurationToSeconds, parseResponsiveSongItem, buildPlayStreamUrl } from './ytmusic';
+import { decryptDesEcbBase64, buildJioSaavnStreamUrls } from './desEcb.js';
+import { parseLrc, parseTimeMs, parseTtml } from './lyricsParser.js';
+import { parseDurationToSeconds, parseResponsiveSongItem, buildPlayStreamUrl } from './ytmusic.js';
 import {
   normalizeTrackQuery,
   scoreMatch,
   scoreCandidateMatch,
   isFullLengthSoundCloudTrack,
-} from './streamResolver';
+} from './streamResolver.js';
 
 const require = createRequire(import.meta.url);
 const { createPlaybackGuard } = require('../../static/player-guard.js');

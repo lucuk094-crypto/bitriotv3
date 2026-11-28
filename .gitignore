@@ -6,3 +6,6 @@ coverage/
 *.log
 .env*
 !.env.example
+# Build output of scripts/build-api.mjs (generated on deploy)
+api/index.js
+api/*.map

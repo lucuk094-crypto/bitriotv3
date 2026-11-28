@@ -4,9 +4,9 @@ import path from 'node:path';
 import { Readable } from 'node:stream';
 import { fileURLToPath } from 'node:url';
 import dotenv from 'dotenv';
-import * as ytmusic from './src/server/ytmusic';
-import { resolveAudioStream, clearStreamCacheForId } from './src/server/streamResolver';
-import { fetchSyncedLyrics } from './src/server/lyricsParser';
+import * as ytmusic from './src/server/ytmusic.js';
+import { resolveAudioStream, clearStreamCacheForId } from './src/server/streamResolver.js';
+import { fetchSyncedLyrics } from './src/server/lyricsParser.js';
 import {
   DICEBEAR_STYLES,
   SUPABASE_ANON_KEY,
@@ -17,28 +17,98 @@ import {
   renderLeaderboardHtml,
   renderProfileHtml,
   writeUserStat,
-} from './src/server/statsStore';
+} from './src/server/statsStore.js';
 
 dotenv.config();
 
+// ---------------------------------------------------------------------------
+// Runtime path resolution
+// Vercel serverless functions are bundled + relocated (only files listed in
+// vercel.json `includeFiles` survive), so __dirname is not reliable there.
+// These helpers resolve the asset folders from several candidate roots and
+// fall back to an in-memory snapshot when the filesystem has been stripped.
+// ---------------------------------------------------------------------------
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
+
+const PROJECT_ROOT = path.resolve(__dirname);
+const CANDIDATE_ROOTS = [
+  PROJECT_ROOT,
+  process.cwd(),
+  path.join(process.cwd(), '..'),
+  '/var/task',
+  '/var/task/user',
+  path.join('/var/task', 'user', 'bitriotv3'),
+];
+
+function findExistingDir(name: string): string | null {
+  for (const root of CANDIDATE_ROOTS) {
+    const candidate = path.join(root, name);
+    try {
+      if (fs.existsSync(candidate) && fs.statSync(candidate).isDirectory()) {
+        return candidate;
+      }
+    } catch {
+      // ignore unreadable candidates
+    }
+  }
+  return null;
+}
+
+const STATIC_DIR = findExistingDir('static');
+const TEMPLATES_DIR = findExistingDir('templates');
+const PUBLIC_ASSETS_DIR = findExistingDir(path.join('public', 'assets'));
+
+// Last-resort in-memory template cache (keyed by filename) so a stripped
+// bundle still renders the UI instead of crashing at request time.
+const templateMemoryCache = new Map<string, string>();
 
 const app = express();
 const PORT = Number.parseInt(process.env.PORT || '3000', 10);
 
+app.set('trust proxy', true);
+app.disable('x-powered-by');
 app.use(express.json({ limit: '10mb' }));
-app.use('/static', express.static(path.join(__dirname, 'static')));
-app.use('/uploads', express.static(path.join(__dirname, 'uploads')));
-app.use('/assets', express.static(path.join(__dirname, 'public', 'assets')));
+app.use(express.urlencoded({ extended: true, limit: '10mb' }));
+
+if (STATIC_DIR) {
+  app.use('/static', express.static(STATIC_DIR, { maxAge: '1h', fallthrough: true }));
+}
+if (PUBLIC_ASSETS_DIR) {
+  app.use('/assets', express.static(PUBLIC_ASSETS_DIR, { maxAge: '1d', fallthrough: true }));
+}
+app.use('/uploads', express.static(path.join(PROJECT_ROOT, 'uploads')));
 
 // In-memory cache index matching /api/cache/* endpoints cleanly on serverless/ephemeral filesystems
 const memoryCacheIndex: Array<{ id: string; metadata: any; lyrics?: any; cachedAt: number }> = [];
 let externalAuthSession: { timestamp: number; data: any } | null = null;
 
 function renderHtmlTemplate(templateName: string): string {
-  const filePath = path.join(__dirname, 'templates', templateName);
-  let html = fs.readFileSync(filePath, 'utf-8');
+  let html = templateMemoryCache.get(templateName);
+  if (html === undefined) {
+    const candidates: string[] = [];
+    if (TEMPLATES_DIR) candidates.push(path.join(TEMPLATES_DIR, templateName));
+    candidates.push(path.join(PROJECT_ROOT, 'templates', templateName));
+    candidates.push(path.join(process.cwd(), 'templates', templateName));
+    for (const filePath of candidates) {
+      try {
+        if (fs.existsSync(filePath)) {
+          html = fs.readFileSync(filePath, 'utf-8');
+          break;
+        }
+      } catch {
+        // try next candidate
+      }
+    }
+    if (html === undefined) {
+      // Graceful degradation instead of FUNCTION_INVOCATION_FAILED
+      return `<!doctype html><html><head><meta charset="utf-8"><title>BeatRiot</title></head>
+<body style="font-family:system-ui;background:#0b0b0f;color:#fff;display:grid;place-items:center;height:100vh;margin:0">
+<div style="text-align:center"><h1>BeatRiot</h1><p>Template "${templateName}" is missing from this deployment.</p>
+<p style="opacity:.6">Redeploy with the repository root as project root.</p></div></body></html>`;
+    }
+    templateMemoryCache.set(templateName, html);
+  }
   const cacheBust = Date.now().toString();
   html = html.replace(
     /\{\{\s*url_for\('static',\s*filename='([^']+)'\)\s*\}\}\?v=\{\{[^}]+\}\}/g,
@@ -48,6 +118,9 @@ function renderHtmlTemplate(templateName: string): string {
     /\{\{\s*url_for\('static',\s*filename='([^']+)'\)\s*\}\}/g,
     '/static/$1'
   );
+  // Jinja-only expressions that have no direct equivalent (e.g. random seeds)
+  html = html.replace(/\{\{[^}]*\}\}/g, '');
+  html = html.replace(/\{%[^%]*%\}/g, '');
   return html;
 }
 
@@ -59,8 +132,25 @@ app.get(['/landing', '/download', '/releases', '/mobile'], (_req, res) => {
   res.type('html').send(renderHtmlTemplate('landing.html'));
 });
 
-app.get('/favicon.ico', (_req, res) => {
-  res.sendFile(path.join(__dirname, 'public', 'assets', 'aistudio', 'WhatsApp_Image_2026-11-28_at_23.58.01_a0cca9a0.jpeg'));
+app.get(['/favicon.ico', '/favicon.png'], (_req, res) => {
+  const iconCandidates = [
+    PUBLIC_ASSETS_DIR
+      ? path.join(PUBLIC_ASSETS_DIR, 'aistudio', 'WhatsApp_Image_2026-11-28_at_23.58.01_a0cca9a0.jpeg')
+      : null,
+    PUBLIC_ASSETS_DIR ? path.join(PUBLIC_ASSETS_DIR, 'aistudio') : null,
+    STATIC_DIR ? path.join(STATIC_DIR, 'icon.png') : null,
+    path.join(PROJECT_ROOT, 'static', 'icon.png'),
+  ].filter(Boolean) as string[];
+  for (const candidate of iconCandidates) {
+    try {
+      if (fs.existsSync(candidate) && fs.statSync(candidate).isFile()) {
+        return res.sendFile(candidate);
+      }
+    } catch {
+      // try next candidate
+    }
+  }
+  return res.status(204).end();
 });
 
 app.get('/robots.txt', (_req, res) => {
@@ -518,6 +608,92 @@ app.get('/api/stats/leaderboard_html', async (req, res) => {
   );
 });
 
+// Restore an Android-app backup (.backup = JSON payload). The client posts
+// multipart/form-data, so a raw body parser is used for this route only.
+app.post(
+  '/api/stats/restore_backup',
+  express.raw({ type: '*/*', limit: '25mb' }),
+  async (req, res) => {
+    try {
+      // express.json() may already have parsed a JSON backup body.
+      if (req.body && typeof req.body === 'object' && !Buffer.isBuffer(req.body)) {
+        const pre = req.body as any;
+        const preId = String(pre.userId || pre.user_id || pre.uuid || '').trim() || generateUuid();
+        await writeUserStat(
+          preId,
+          String(pre.name || pre.username || 'BeatRiot User').slice(0, 60),
+          pre.profileUrl || pre.avatar || null,
+          pre.email || null,
+          Number.parseInt(String(pre.totalListenMs ?? pre.total_listen_ms ?? 0), 10) || 0,
+          Number.parseInt(String(pre.weeklyListenMs ?? pre.weekly_listen_ms ?? 0), 10) || 0
+        );
+        const preHistory = Array.isArray(pre.history)
+          ? pre.history
+          : Array.isArray(pre.recentlyPlayed)
+            ? pre.recentlyPlayed
+            : [];
+        return res.json({ success: true, userId: preId, history: preHistory });
+      }
+
+      const raw = Buffer.isBuffer(req.body) ? req.body.toString('utf-8') : String(req.body || '');
+      // Minimal multipart extraction: pull the first JSON/text part out of the body.
+      let payloadText = raw;
+      const boundaryMatch = /boundary=(?:"([^"]+)"|([^;]+))/i.exec(
+        String(req.headers['content-type'] || '')
+      );
+      if (boundaryMatch) {
+        const boundary = '--' + (boundaryMatch[1] || boundaryMatch[2] || '').trim();
+        const parts = raw.split(boundary);
+        for (const part of parts) {
+          const splitIdx = part.indexOf('\r\n\r\n');
+          if (splitIdx === -1) continue;
+          const candidate = part.slice(splitIdx + 4).replace(/\r\n$/, '').trim();
+          if (candidate.startsWith('{') || candidate.startsWith('[')) {
+            payloadText = candidate;
+            break;
+          }
+        }
+      }
+
+      let parsed: any;
+      try {
+        parsed = JSON.parse(payloadText);
+      } catch {
+        return res.status(400).json({ success: false, error: 'Backup file is not valid JSON' });
+      }
+
+      const userId = String(parsed.userId || parsed.user_id || parsed.uuid || '').trim() || generateUuid();
+      const name = String(parsed.name || parsed.username || 'BeatRiot User').slice(0, 60);
+      const profileUrl = parsed.profileUrl || parsed.avatar || null;
+      const email = parsed.email || null;
+      const totalListenMs =
+        Number.parseInt(String(parsed.totalListenMs ?? parsed.total_listen_ms ?? 0), 10) || 0;
+      const weeklyListenMs =
+        Number.parseInt(String(parsed.weeklyListenMs ?? parsed.weekly_listen_ms ?? 0), 10) || 0;
+
+      await writeUserStat(userId, name, profileUrl, email, totalListenMs, weeklyListenMs);
+
+      const history =
+        Array.isArray(parsed.history)
+          ? parsed.history
+          : Array.isArray(parsed.recentlyPlayed)
+            ? parsed.recentlyPlayed
+            : [];
+
+      return res.json({
+        success: true,
+        userId,
+        name,
+        profileUrl,
+        totalListenMs,
+        history,
+      });
+    } catch (err: any) {
+      return res.status(500).json({ success: false, error: err?.message || 'Restore failed' });
+    }
+  }
+);
+
 app.get('/api/auth/qr/status', async (req, res) => {
   const token = String(req.query.token || '').trim();
   if (!token) return res.status(400).json({ error: 'Missing token' });
@@ -602,6 +778,44 @@ app.all('/api/auth/session', (req, res) => {
   return res.json({ success: true, logged_in: false });
 });
 
-app.listen(PORT, '0.0.0.0', () => {
-  console.log(`BeatRiot server listening on http://0.0.0.0:${PORT}`);
+// ==================== FALLBACKS ====================
+// Unknown API routes must answer JSON (never an HTML error page), so client
+// fetch() calls can parse the response safely.
+app.use('/api', (req, res) => {
+  res.status(404).json({
+    success: false,
+    error: `Unknown API endpoint: ${req.method} ${req.originalUrl}`,
+  });
 });
+
+// Anything not matched and not an API call falls back to the app shell.
+app.get('*', (_req, res) => {
+  res.type('html').send(renderHtmlTemplate('index.html'));
+});
+
+// Central error handler: keeps the function alive instead of crashing.
+app.use((err: any, req: any, res: any, _next: any) => {
+  console.error('[BeatRiot] Unhandled error:', err?.message || err);
+  if (res.headersSent) return res.end();
+  if (String(req.originalUrl || '').startsWith('/api/')) {
+    return res.status(500).json({ success: false, error: err?.message || 'Internal error' });
+  }
+  return res.status(500).type('text').send('Internal server error');
+});
+
+// ---------------------------------------------------------------------------
+// Startup
+// On Vercel the module is imported by the serverless runtime, which needs the
+// Express app exported (default export). Locally (`npm run dev` / `npm start`)
+// we still bind a port. `process.env.VERCEL` is set automatically by Vercel.
+// ---------------------------------------------------------------------------
+const isServerlessRuntime = Boolean(process.env.VERCEL);
+
+if (!isServerlessRuntime) {
+  app.listen(PORT, '0.0.0.0', () => {
+    console.log(`BeatRiot server listening on http://0.0.0.0:${PORT}`);
+  });
+}
+
+export default app;
+export { app };
