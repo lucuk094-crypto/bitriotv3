@@ -3,7 +3,9 @@ import { buildJioSaavnStreamUrls } from './desEcb.js';
 export interface ResolvedStream {
   url: string;
   mimeType: string;
-  source: 'youtube' | 'jiosaavn' | 'soundcloud' | 'deezer' | 'audius';
+  source: 'youtube' | 'jiosaavn' | 'soundcloud' | 'deezer' | 'audius' | 'search';
+  /** True when `url` points at /api/search/stream (a YouTube Music id we still have to resolve) */
+  needsResolve?: boolean;
   userAgent?: string;
   buffer?: Buffer;
   expiresAt: number;
@@ -86,6 +88,16 @@ export function scoreMatch(
   }
   return score;
 }
+
+// ============================================================================
+// Playability validation
+// ----------------------------------------------------------------------------
+// Browsers can only play plain progressive files (MP3/M4A) and PlayReady-free
+// fMP4. SoundCloud's *official* tracks are served as SAMPLE-AES / CENC
+// (`cbc-encrypted-hls` / `ctr-encrypted-hls`), which decode to silence and make
+// <audio> fire `DEMUXER_ERROR_COULD_NOT_OPEN` -> the UI then auto-skips track
+// after track. Every candidate must pass these checks before we hand it over.
+// ============================================================================
 
 const VARIANT_TOKENS = [
   'slowed',
@@ -200,6 +212,68 @@ async function resolveTrackMetaFromYouTube(
   } catch {
     return null;
   }
+}
+
+export function isMp3Frame(buf: Buffer): boolean {
+  if (buf.length < 3) return false;
+  // ID3 tag or MPEG audio frame sync (0xFF 0xEx/0xFx)
+  if (buf[0] === 0x49 && buf[1] === 0x44 && buf[2] === 0x33) return true;
+  return buf[0] === 0xff && (buf[1] & 0xe0) === 0xe0;
+}
+
+function mp4HasEncryptedSampleEntry(buf: Buffer): boolean {
+  // 'enca' = encrypted audio sample entry (CENC / SAMPLE-AES)
+  const head = buf.subarray(0, Math.min(buf.length, 400_000));
+  return head.includes(Buffer.from('enca'));
+}
+
+export function mp4LooksPlayable(buf: Buffer): boolean {
+  if (buf.length < 1000) return false;
+  const head = buf.subarray(0, 256);
+  const brand = head.subarray(4, 8).toString('latin1');
+  if (brand !== 'ftyp') return false;
+  const headText = buf.subarray(0, Math.min(buf.length, 400_000)).toString('latin1');
+  if (!headText.includes('moov')) return false;
+  return !mp4HasEncryptedSampleEntry(buf);
+}
+
+/** Probes the first bytes of a remote URL and rejects encrypted/broken files. */
+async function probePlayableAudio(
+  url: string,
+  userAgent?: string
+): Promise<{ ok: boolean; mimeType?: string }> {
+  try {
+    const res = await fetch(url, {
+      headers: { Range: 'bytes=0-2047', ...(userAgent ? { 'User-Agent': userAgent } : {}) },
+      signal: AbortSignal.timeout(6000),
+    });
+    if (!res.ok && res.status !== 206) return { ok: false };
+    const contentType = String(res.headers.get('content-type') || '').toLowerCase();
+    if (contentType.includes('mpegurl') || contentType.includes('application/x-mpegurl')) {
+      return { ok: false };
+    }
+    const buf = Buffer.from(await res.arrayBuffer());
+    if (isMp3Frame(buf)) return { ok: true, mimeType: 'audio/mpeg' };
+    if (buf.length >= 8 && buf.subarray(4, 8).toString('latin1') === 'ftyp') {
+      // ftyp at the very start; full moov lives later, so only reject enca when visible
+      if (mp4HasEncryptedSampleEntry(buf)) return { ok: false };
+      return { ok: true, mimeType: 'audio/mp4' };
+    }
+    if (buf.subarray(0, 4).toString('latin1') === 'OggS') return { ok: true, mimeType: 'audio/ogg' };
+    if (buf[0] === 0x1a && buf[1] === 0x45 && buf[2] === 0xdf && buf[3] === 0xa3) {
+      return { ok: true, mimeType: 'audio/webm' };
+    }
+    return { ok: false };
+  } catch {
+    return { ok: false };
+  }
+}
+
+export function isEncryptedSoundCloudTranscoding(tc: any): boolean {
+  const protocol = String(tc?.format?.protocol || '').toLowerCase();
+  if (protocol.includes('encrypted')) return true;
+  if (protocol === 'hls' || protocol === 'progressive') return false;
+  return true; // unknown protocol -> treat as unplayable
 }
 
 async function tryYouTubeInnerTubeStream(
@@ -331,9 +405,13 @@ async function tryJioSaavnStream(
             signal: AbortSignal.timeout(5000),
           });
           if (probe.ok || probe.status === 206) {
+            const detected = String(probe.headers.get('content-type') || '').toLowerCase();
+            const mimeType = detected.includes('mpeg') && !detected.includes('mp4')
+              ? 'audio/mpeg'
+              : 'audio/mp4';
             return {
               url: candidateUrl,
-              mimeType: 'audio/mp4',
+              mimeType,
               source: 'jiosaavn',
               expiresAt: Date.now() + STREAM_TTL_MS,
             };
@@ -472,7 +550,7 @@ async function trySoundCloudStream(
       .filter((entry) => entry.score >= 35)
       .sort((a, b) => b.score - a.score);
 
-    for (const { track } of candidates.slice(0, 3)) {
+    for (const { track } of candidates.slice(0, 5)) {
       const transcodings: any[] = track.media?.transcodings || [];
       const authParam = track.track_authorization
         ? `&track_authorization=${encodeURIComponent(track.track_authorization)}`
@@ -504,15 +582,24 @@ async function trySoundCloudStream(
         }
       }
 
-      // Assemble full-length AAC fMP4 stream (aac_160k -> aac_96k)
+      // Assemble full-length AAC fMP4 stream.
+      // Only plain (`hls`) transcodings are usable: official SoundCloud tracks
+      // offer `cbc-encrypted-hls` / `ctr-encrypted-hls`, which produce files with
+      // an `enca` sample entry that browsers refuse to decode.
       const aacHls =
-        transcodings.find((tc) => tc.preset === 'aac_160k' && tc.url) ||
-        transcodings.find((tc) => tc.preset === 'aac_96k' && tc.url) ||
+        transcodings.find(
+          (tc) =>
+            tc.preset === 'aac_160k' && tc.url && !isEncryptedSoundCloudTranscoding(tc)
+        ) ||
+        transcodings.find(
+          (tc) => tc.preset === 'aac_96k' && tc.url && !isEncryptedSoundCloudTranscoding(tc)
+        ) ||
         transcodings.find(
           (tc) =>
             tc.format?.protocol === 'hls' &&
             String(tc.format?.mime_type || '').includes('audio/mp4') &&
-            tc.url
+            tc.url &&
+            !isEncryptedSoundCloudTranscoding(tc)
         );
 
       if (!aacHls) continue;
@@ -539,8 +626,12 @@ async function trySoundCloudStream(
 
         if (!initUri || segments.length === 0) continue;
 
-        const buffers = await fetchBuffersInBatches([initUri, ...segments], 6);
-        const combined = Buffer.concat(buffers);
+        const segmentBuffers = await fetchBuffersInBatches([initUri, ...segments], 6);
+        const combined = Buffer.concat(segmentBuffers);
+        // Never hand the browser an encrypted or truncated container.
+        if (!mp4LooksPlayable(combined)) {
+          continue;
+        }
         if (combined.length > 0) {
           return {
             url: `soundcloud://track/${track.id}`,
@@ -573,7 +664,20 @@ async function tryDeezerStream(
     );
     if (!res.ok) return null;
     const data = (await res.json()) as { data?: any[] };
-    const match = (data.data || []).find((item) => item?.preview);
+    const cleanTargetTitle = normalizeTrackQuery(title, '');
+    const cleanTargetArtist = artist.replace(/ - Topic$/i, '').split(',')[0].trim();
+    const match = (data.data || []).find((item) => {
+      if (!item?.preview) return false;
+      const score = scoreCandidateMatch(
+        item.title || '',
+        item.artist?.name || '',
+        cleanTargetTitle || title,
+        cleanTargetArtist,
+        30,
+        0
+      );
+      return score >= 55;
+    });
     if (!match?.preview) return null;
     return {
       url: match.preview,
@@ -615,22 +719,30 @@ export async function resolveAudioStream(
     }
   }
 
+  // 3. Last resort before giving up: point the client at the YouTube Music
+  // catalog entry so the browser can try the official stream directly. This is
+  // used when the uploaded (YouTube) video is bot-gated *and* no third-party
+  // source produced a decodable file. `/api/search/stream/:id` resolves it.
+  if (!title) {
+    return null;
+  }
+
   if (title) {
-    // 3. Full-length 320kbps fallback via JioSaavn (strict artist/title/duration match)
+    // 4. Full-length 320kbps fallback via JioSaavn (strict artist/title/duration match)
     const saavn = await tryJioSaavnStream(title, artist, durationHintSec);
     if (saavn) {
       setStreamCache(videoId, saavn);
       return saavn;
     }
 
-    // 4. Full-length 160kbps/MP3 fallback via SoundCloud (filters out 30s snips)
+    // 5. Full-length 160kbps/MP3 fallback via SoundCloud (filters out 30s snips)
     const sc = await trySoundCloudStream(title, artist, durationHintSec);
     if (sc) {
       setStreamCache(videoId, sc);
       return sc;
     }
 
-    // 5. Last-resort Deezer 30s preview fallback
+    // 6. Last-resort Deezer 30s preview fallback
     const deezer = await tryDeezerStream(title, artist);
     if (deezer) {
       setStreamCache(videoId, deezer);

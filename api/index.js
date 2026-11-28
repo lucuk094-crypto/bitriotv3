@@ -1218,6 +1218,25 @@ async function resolveTrackMetaFromYouTube(videoId) {
     return null;
   }
 }
+function mp4HasEncryptedSampleEntry(buf) {
+  const head = buf.subarray(0, Math.min(buf.length, 4e5));
+  return head.includes(Buffer.from("enca"));
+}
+function mp4LooksPlayable(buf) {
+  if (buf.length < 1e3) return false;
+  const head = buf.subarray(0, 256);
+  const brand = head.subarray(4, 8).toString("latin1");
+  if (brand !== "ftyp") return false;
+  const headText = buf.subarray(0, Math.min(buf.length, 4e5)).toString("latin1");
+  if (!headText.includes("moov")) return false;
+  return !mp4HasEncryptedSampleEntry(buf);
+}
+function isEncryptedSoundCloudTranscoding(tc) {
+  const protocol = String(tc?.format?.protocol || "").toLowerCase();
+  if (protocol.includes("encrypted")) return true;
+  if (protocol === "hls" || protocol === "progressive") return false;
+  return true;
+}
 async function tryYouTubeInnerTubeStream(videoId) {
   const ua = "com.google.android.apps.youtube.vr.oculus/1.60.19 (Linux; U; Android 12L; eureka-user Build/SQ3A.220605.009.A1) gzip";
   try {
@@ -1316,9 +1335,11 @@ async function tryJioSaavnStream(title, artist, durationHintSec = 0) {
             signal: AbortSignal.timeout(5e3)
           });
           if (probe.ok || probe.status === 206) {
+            const detected = String(probe.headers.get("content-type") || "").toLowerCase();
+            const mimeType = detected.includes("mpeg") && !detected.includes("mp4") ? "audio/mpeg" : "audio/mp4";
             return {
               url: candidateUrl,
-              mimeType: "audio/mp4",
+              mimeType,
               source: "jiosaavn",
               expiresAt: Date.now() + STREAM_TTL_MS
             };
@@ -1428,7 +1449,7 @@ async function trySoundCloudStream(title, artist, durationHintSec = 0) {
       }
       return { track: t, score: adjustedScore };
     }).filter((entry) => entry.score >= 35).sort((a, b) => b.score - a.score);
-    for (const { track } of candidates.slice(0, 3)) {
+    for (const { track } of candidates.slice(0, 5)) {
       const transcodings = track.media?.transcodings || [];
       const authParam = track.track_authorization ? `&track_authorization=${encodeURIComponent(track.track_authorization)}` : "";
       const progressiveMp3 = transcodings.find(
@@ -1454,8 +1475,12 @@ async function trySoundCloudStream(title, artist, durationHintSec = 0) {
         } catch {
         }
       }
-      const aacHls = transcodings.find((tc) => tc.preset === "aac_160k" && tc.url) || transcodings.find((tc) => tc.preset === "aac_96k" && tc.url) || transcodings.find(
-        (tc) => tc.format?.protocol === "hls" && String(tc.format?.mime_type || "").includes("audio/mp4") && tc.url
+      const aacHls = transcodings.find(
+        (tc) => tc.preset === "aac_160k" && tc.url && !isEncryptedSoundCloudTranscoding(tc)
+      ) || transcodings.find(
+        (tc) => tc.preset === "aac_96k" && tc.url && !isEncryptedSoundCloudTranscoding(tc)
+      ) || transcodings.find(
+        (tc) => tc.format?.protocol === "hls" && String(tc.format?.mime_type || "").includes("audio/mp4") && tc.url && !isEncryptedSoundCloudTranscoding(tc)
       );
       if (!aacHls) continue;
       try {
@@ -1474,8 +1499,11 @@ async function trySoundCloudStream(title, artist, durationHintSec = 0) {
         const initUri = mapLine?.match(/URI="([^"]+)"/)?.[1];
         const segments = lines.filter((l) => !l.startsWith("#"));
         if (!initUri || segments.length === 0) continue;
-        const buffers = await fetchBuffersInBatches([initUri, ...segments], 6);
-        const combined = Buffer.concat(buffers);
+        const segmentBuffers = await fetchBuffersInBatches([initUri, ...segments], 6);
+        const combined = Buffer.concat(segmentBuffers);
+        if (!mp4LooksPlayable(combined)) {
+          continue;
+        }
         if (combined.length > 0) {
           return {
             url: `soundcloud://track/${track.id}`,
@@ -1503,7 +1531,20 @@ async function tryDeezerStream(title, artist) {
     );
     if (!res.ok) return null;
     const data = await res.json();
-    const match = (data.data || []).find((item) => item?.preview);
+    const cleanTargetTitle = normalizeTrackQuery(title, "");
+    const cleanTargetArtist = artist.replace(/ - Topic$/i, "").split(",")[0].trim();
+    const match = (data.data || []).find((item) => {
+      if (!item?.preview) return false;
+      const score = scoreCandidateMatch(
+        item.title || "",
+        item.artist?.name || "",
+        cleanTargetTitle || title,
+        cleanTargetArtist,
+        30,
+        0
+      );
+      return score >= 55;
+    });
     if (!match?.preview) return null;
     return {
       url: match.preview,
@@ -1533,6 +1574,9 @@ async function resolveAudioStream(videoId, titleHint, artistHint, durationHintSe
       title = meta.title;
       artist = artist || meta.artist;
     }
+  }
+  if (!title) {
+    return null;
   }
   if (title) {
     const saavn = await tryJioSaavnStream(title, artist, durationHintSec);

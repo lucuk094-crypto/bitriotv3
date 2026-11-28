@@ -10,6 +10,9 @@ import {
   scoreMatch,
   scoreCandidateMatch,
   isFullLengthSoundCloudTrack,
+  isEncryptedSoundCloudTranscoding,
+  mp4LooksPlayable,
+  isMp3Frame,
 } from './streamResolver.js';
 
 const require = createRequire(import.meta.url);
@@ -204,4 +207,63 @@ test('streamResolver normalizes queries, scores candidates, and rejects 30s Soun
     isFullLengthSoundCloudTrack({ policy: 'ALLOW', duration: 197000, full_duration: 197000, media: { transcodings: [{}] } }, 197),
     true
   );
+});
+
+
+// ---------------------------------------------------------------------------
+// Stream playability (regression: encrypted SoundCloud sources made every track
+// fail with DEMUXER_ERROR_COULD_NOT_OPEN and the player skipped song after song)
+// ---------------------------------------------------------------------------
+
+function ftypHeader(brand = 'iso5'): Buffer {
+  const head = Buffer.alloc(64);
+  head.writeUInt32BE(28, 0);
+  head.write('ftyp', 4, 'latin1');
+  head.write(brand, 8, 'latin1');
+  return head;
+}
+
+test('encrypted SoundCloud transcodings are rejected, plain HLS accepted', () => {
+  assert.equal(
+    isEncryptedSoundCloudTranscoding({ format: { protocol: 'cbc-encrypted-hls' } }),
+    true
+  );
+  assert.equal(
+    isEncryptedSoundCloudTranscoding({ format: { protocol: 'ctr-encrypted-hls' } }),
+    true
+  );
+  assert.equal(isEncryptedSoundCloudTranscoding({ format: { protocol: 'hls' } }), false);
+  assert.equal(isEncryptedSoundCloudTranscoding({ format: { protocol: 'progressive' } }), false);
+  // Unknown protocols must be treated as unplayable rather than guessed
+  assert.equal(isEncryptedSoundCloudTranscoding({ format: { protocol: 'mystery' } }), true);
+});
+
+test('mp4 stream with enca sample entry is rejected as unplayable', () => {
+  const plain = Buffer.concat([
+    ftypHeader(),
+    Buffer.from('moov', 'latin1'),
+    Buffer.alloc(2000),
+  ]);
+  assert.equal(mp4LooksPlayable(plain), true);
+
+  const encrypted = Buffer.concat([
+    ftypHeader(),
+    Buffer.from('moov'.padEnd(16, '\0'), 'latin1'),
+    Buffer.from('enca', 'latin1'),
+    Buffer.alloc(2000),
+  ]);
+  assert.equal(mp4LooksPlayable(encrypted), false);
+
+  // Missing moov (truncated init segment) is not playable
+  assert.equal(mp4LooksPlayable(Buffer.concat([ftypHeader(), Buffer.alloc(2000)])), false);
+
+  // Too small to be a usable init segment
+  assert.equal(mp4LooksPlayable(Buffer.concat([ftypHeader(), Buffer.from('moov', 'latin1')])), false);
+});
+
+test('mp3 detection accepts ID3 and frame sync, rejects junk', () => {
+  assert.equal(isMp3Frame(Buffer.from([0x49, 0x44, 0x33, 0x04])), true); // ID3
+  assert.equal(isMp3Frame(Buffer.from([0xff, 0xfb, 0x90, 0x00])), true); // frame sync
+  assert.equal(isMp3Frame(Buffer.from([0x00, 0x00, 0x00, 0x20])), false);
+  assert.equal(isMp3Frame(Buffer.from([0x00])), false);
 });
