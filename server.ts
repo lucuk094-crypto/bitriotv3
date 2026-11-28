@@ -59,6 +59,10 @@ app.get(['/landing', '/download', '/releases', '/mobile'], (_req, res) => {
   res.type('html').send(renderHtmlTemplate('landing.html'));
 });
 
+app.get('/favicon.ico', (_req, res) => {
+  res.sendFile(path.join(__dirname, 'public', 'assets', 'aistudio', 'WhatsApp_Image_2026-11-28_at_23.58.01_a0cca9a0.jpeg'));
+});
+
 app.get('/robots.txt', (_req, res) => {
   res
     .type('text/plain')
