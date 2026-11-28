@@ -5,7 +5,11 @@ import { Readable } from 'node:stream';
 import { fileURLToPath } from 'node:url';
 import dotenv from 'dotenv';
 import * as ytmusic from './src/server/ytmusic.js';
-import { resolveAudioStream, clearStreamCacheForId } from './src/server/streamResolver.js';
+import {
+  resolveAudioStream,
+  clearStreamCacheForId,
+  mp4DurationSec,
+} from './src/server/streamResolver.js';
 import { fetchSyncedLyrics } from './src/server/lyricsParser.js';
 import {
   DICEBEAR_STYLES,
@@ -335,6 +339,8 @@ app.get(['/api/play_stream', '/api/stream'], async (req, res) => {
       res.setHeader('Accept-Ranges', 'bytes');
       res.setHeader('Cache-Control', 'public, max-age=300');
       res.setHeader('X-Stream-Source', resolved.source);
+      res.setHeader('X-Stream-Duration', String(Math.round(mp4DurationSec(resolved.buffer))));
+      res.setHeader('X-Stream-Build', '7959c0a');
 
       const rangeHeader = String(req.headers.range || '');
       const rangeMatch = rangeHeader.match(/^bytes=(\d*)-(\d*)$/);
